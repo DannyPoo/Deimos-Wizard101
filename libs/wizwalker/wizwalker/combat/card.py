@@ -153,9 +153,38 @@ class CombatCard:
         Raises:
             ExceptionalTimeout: if passed timeout; getting graphical spell took too long
         """
-        return await wizwalker.utils.maybe_wait_for_value_with_timeout(
-            self.get_graphical_spell, inverse_value=True, timeout=timeout
-        )
+        try:
+            return await wizwalker.utils.maybe_wait_for_value_with_timeout(
+                self.get_graphical_spell, inverse_value=True, timeout=timeout
+            )
+        except Exception as exc:
+            await self._log_graphical_spell_failure(exc)
+            raise
+
+    async def _log_graphical_spell_failure(self, exc: Exception):
+        # TEMP troubleshooting: wizwalker logging is disabled by default, so enable
+        # just this module and log what the card window actually holds.
+        from loguru import logger
+        from wizwalker.constants import Primitive
+
+        logger.enable("wizwalker.combat.card")
+        window = self._spell_window
+        details = {"error": f"{type(exc).__name__}: {exc}"}
+        try:
+            details["type_name"] = await window.maybe_read_type_name()
+        except Exception as e:
+            details["type_name"] = f"<read failed: {e}>"
+        try:
+            details["base_address"] = hex(await window.read_base_address())
+        except Exception as e:
+            details["base_address"] = f"<read failed: {e}>"
+        for offset in (1104, 1112):
+            try:
+                value = await window.read_value_from_offset(offset, Primitive.int64)
+                details[f"ptr@{offset}"] = hex(value)
+            except Exception as e:
+                details[f"ptr@{offset}"] = f"<read failed: {e}>"
+        logger.warning(f"[combat-debug] graphical spell not found on card: {details}")
 
     async def get_spell_effects(
         self,
