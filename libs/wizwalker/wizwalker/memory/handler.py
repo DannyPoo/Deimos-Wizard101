@@ -8,7 +8,7 @@ import pymem
 import pymem.exception
 from loguru import logger
 
-from wizwalker import HookAlreadyActivated, HookNotActive, HookNotReady
+from wizwalker import HookAlreadyActivated, HookNotActive, HookNotReady, PatternFailed
 from .hooks import (
     ChatHook,
     ChatSendHook,
@@ -25,6 +25,8 @@ from .hooks import (
     AhmarraAutoPuzzleHook,
     UpdateZoneCounterHook,
     ServerMoveSnapbackHook,
+    CalescentTrackerActiveHook,
+    CalescentTrackerPositionHook,
     MemoryHook
 )
 from .memory_reader import MemoryReader, Primitive
@@ -36,19 +38,24 @@ class HookHandler(MemoryReader):
     Manages hooks
     """
 
-    # Updated for the Nov 2026 game build. Old signature (kept for reference):
-    #   \x48\x8B\xC4\x55\x41\x54\x41\x55\x41\x56\x41\x57.......\x48......\x48.......
-    #   \x48\x89\x58\x10\x48\x89\x70\x18\x48\x89\x78\x20.......\x48\x33\xC4.......
-    #   \x4C\x8B\xE9.......\x80......\x0F
-    # The new target is a 3928-byte function with no references found in .text/.rdata/.data.
     AUTOBOT_PATTERN = (
-        rb"\x48\x8B\xC4\x48\x89\x58\x08\x48\x89\x70\x18\x48\x89\x78\x20\x55\x41\x54\x41\x55\x41\x56\x41\x57"
-        rb"\x48\x8D\x68.\x48\x81\xEC....\x0F\x29\x70.\x0F\x29\x78.\x48\x8B\xC2\x4C\x8B\xE1"
-        rb"\x48\x83\x7A\x18\x10\x72.\x48\x8B\x02\x48\x8D\x15....\x48\x8B\xC8\xFF\x15...."
-        rb"\x4C\x8B\xE8\x48\x85\xC0\x0F\x84...."
+        rb"\x48\x8B\xC4\x55\x41\x54\x41\x55\x41\x56\x41\x57......."
+        rb"\x48......\x48.......\x48\x89\x58\x10\x48\x89"
+        rb"\x70\x18\x48\x89\x78\x20.......\x48\x33\xC4....."
+        rb"..\x4C\x8B\xE9.......\x80......\x0F"
     )
     # rounded down
     AUTOBOT_SIZE = 3900
+
+    AUTOBOT_PATTERN_TWO = (
+        rb"\x48\x89\x5C\x24.\x48\x89\x74\x24.\x48\x89\x7C\x24."
+        rb"\x55\x41\x54\x41\x55\x41\x56\x41\x57"
+        rb"\x48\x8D\xAC\x24....\x48\x81\xEC...."
+        rb"\x48\x8B\x05....\x48\x33\xC4\x48\x89\x85...."
+        rb"\x4C\x8B\xF1.......\x80......\x0F\x84...."
+    )
+    # rounded down
+    AUTOBOT_SIZE_TWO = 4100
 
     def __init__(self, process: pymem.Pymem, client):
         super().__init__(process)
@@ -59,6 +66,7 @@ class HookHandler(MemoryReader):
         self._autobot_lock = None
         self._original_autobot_bytes = b""
         self._autobot_pos = 0
+        self._game_compiled_type = 0
 
         # TODO: Is this signature correct?
         self._active_hooks: dict[type, MemoryHook] = {}
@@ -68,7 +76,13 @@ class HookHandler(MemoryReader):
         self._dance_moves_transtable = str.maketrans("abcd", "WDSA")
 
     async def _get_open_autobot_address(self, size: int) -> int:
-        if self._autobot_pos + size > self.AUTOBOT_SIZE:
+        if self._game_compiled_type == 1:
+            autobot_size = self.AUTOBOT_SIZE
+
+        elif self._game_compiled_type == 2:
+            autobot_size = self.AUTOBOT_SIZE_TWO
+
+        if self._autobot_pos + size > autobot_size:
             raise RuntimeError("Somehow went over autobot size")
 
         addr = self._autobot_address + self._autobot_pos
@@ -80,11 +94,20 @@ class HookHandler(MemoryReader):
         return addr
 
     async def _get_autobot_address(self):
-        addr = await self.pattern_scan(
-            self.AUTOBOT_PATTERN, module="WizardGraphicalClient.exe"
-        )
-        if addr is None:
-            raise RuntimeError("Pattern scan failed for autobot pattern")
+        try:
+            addr = await self.pattern_scan(
+                self.AUTOBOT_PATTERN, module="WizardGraphicalClient.exe"
+            )
+            if addr is None:
+                raise RuntimeError("Pattern scan failed for autobot pattern")
+            self._game_compiled_type = 1
+        except PatternFailed:
+            addr = await self.pattern_scan(
+                self.AUTOBOT_PATTERN_TWO, module="WizardGraphicalClient.exe"
+            )
+            if addr is None:
+                raise RuntimeError("Pattern scan failed for autobot pattern")
+            self._game_compiled_type = 2
 
         self._autobot_address = addr
 
@@ -93,20 +116,37 @@ class HookHandler(MemoryReader):
         if self._autobot_address is None:
             await self._get_autobot_address()
 
-            # we only need to write back the pattern
-            self._original_autobot_bytes = await self.read_bytes(
-                self._autobot_address, len(self.AUTOBOT_PATTERN)
-            )
-            logger.debug(
-                f"Got original bytes {self._original_autobot_bytes} from autobot"
-            )
-            await self.write_bytes(self._autobot_address, b"\x00" * self.AUTOBOT_SIZE)
+            if self._game_compiled_type == 1:
+                # we only need to write back the pattern
+                self._original_autobot_bytes = await self.read_bytes(
+                    self._autobot_address, len(self.AUTOBOT_PATTERN)
+                )
+                logger.debug(
+                    f"Got original bytes {self._original_autobot_bytes} from autobot"
+                )
+                await self.write_bytes(self._autobot_address, b"\x00" * self.AUTOBOT_SIZE)
+
+            elif self._game_compiled_type == 2:
+                # we only need to write back the pattern
+                self._original_autobot_bytes = await self.read_bytes(
+                    self._autobot_address, len(self.AUTOBOT_PATTERN_TWO)
+                )
+                logger.debug(
+                    f"Got original bytes {self._original_autobot_bytes} from autobot"
+                )
+                await self.write_bytes(self._autobot_address, b"\x00" * self.AUTOBOT_SIZE_TWO)
 
     async def _rewrite_autobot(self):
         if self._autobot_address is not None:
-            compare_bytes = await self.read_bytes(
-                self._autobot_address, len(self.AUTOBOT_PATTERN)
-            )
+            if self._game_compiled_type == 1:
+                compare_bytes = await self.read_bytes(
+                    self._autobot_address, len(self.AUTOBOT_PATTERN)
+                )
+
+            elif self._game_compiled_type == 2:
+                compare_bytes = await self.read_bytes(
+                    self._autobot_address, len(self.AUTOBOT_PATTERN_TWO)
+                )
             # Give some time for execution point to leave hooks
             await asyncio.sleep(0.5)
 
@@ -207,6 +247,8 @@ class HookHandler(MemoryReader):
         await self.activate_auto_puzzle_hook(wait_for_ready=False)
         await self.activate_update_zone_counter_hook(wait_for_ready=False)
         await self.activate_server_move_snapback_hook(wait_for_ready=False)
+        await self.activate_calescent_tracker_active_hook(wait_for_ready=False)
+        await self.activate_calescent_tracker_position_hook(wait_for_ready=False)
 
         if wait_for_ready:
             wait_tasks = []
@@ -503,6 +545,72 @@ class HookHandler(MemoryReader):
         return await self._read_hook_base_addr(
             "current_render_context", "Render context"
         )
+
+    async def activate_calescent_tracker_active_hook(
+            self, *, wait_for_ready: bool = False, timeout: float = None
+    ):
+        if self._check_if_hook_active(CalescentTrackerActiveHook):
+            raise HookAlreadyActivated("Calescent tracker active")
+
+        await self._check_for_autobot()
+
+        calescent_tracker_active_hook = CalescentTrackerActiveHook(self)
+        await calescent_tracker_active_hook.hook()
+
+        self._active_hooks[CalescentTrackerActiveHook] = calescent_tracker_active_hook
+        self._base_addrs[
+            "tracker_active_bool"
+        ] = calescent_tracker_active_hook.tracker_active_bool
+
+    async def deactivate_calescent_tracker_active_hook(self):
+        if not self._check_if_hook_active(CalescentTrackerActiveHook):
+            raise HookNotActive("Calescent tracker active")
+
+        hook = self._active_hooks.pop(CalescentTrackerActiveHook)
+        await hook.unhook()
+
+        del self._base_addrs["tracker_active_bool"]
+
+    async def read_calescent_tracker_active_bool(self):
+        addr = self._base_addrs.get("tracker_active_bool")
+
+        if addr is None:
+            raise HookNotActive(CalescentTrackerActiveHook)
+
+        return addr
+
+    async def activate_calescent_tracker_position_hook(
+            self, *, wait_for_ready: bool = False, timeout: float = None
+    ):
+        if self._check_if_hook_active(CalescentTrackerPositionHook):
+            raise HookAlreadyActivated("Calescent tracker position")
+
+        await self._check_for_autobot()
+
+        calescent_tracker_position_hook = CalescentTrackerPositionHook(self)
+        await calescent_tracker_position_hook.hook()
+
+        self._active_hooks[CalescentTrackerPositionHook] = calescent_tracker_position_hook
+        self._base_addrs[
+            "tracker_position"
+        ] = calescent_tracker_position_hook.tracker_position
+
+    async def deactivate_calescent_tracker_position_hook(self):
+        if not self._check_if_hook_active(CalescentTrackerPositionHook):
+            raise HookNotActive("Calescent tracker position")
+
+        hook = self._active_hooks.pop(CalescentTrackerPositionHook)
+        await hook.unhook()
+
+        del self._base_addrs["tracker_position"]
+
+    async def read_current_calescent_tracker_position_base(self):
+        addr = self._base_addrs.get("tracker_position")
+
+        if addr is None:
+            raise HookNotActive(CalescentTrackerPositionHook)
+
+        return addr
 
     async def activate_movement_teleport_hook(
             self, *, wait_for_ready: bool = False, timeout: float = None
